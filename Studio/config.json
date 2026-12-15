@@ -1,0 +1,8 @@
+{
+  "adb": "",
+  "serial": "",
+  "ports": [16384, 16416, 5555],
+  "timeout": 8,
+  "out_dir": "shots",
+  "export_dir": "exports"
+}

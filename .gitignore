@@ -1,0 +1,14 @@
+.venv/
+.tmp/
+__pycache__/
+*.pyc
+logs/
+exports/
+config/test.yaml
+Studio/_internal/
+Studio/Studio.exe
+Studio/shots/
+Studio/exports/
+Studio/logs/
+Studio/build/
+Studio/dist/

@@ -1,0 +1,57 @@
+# ============================================================
+# 爆炒江湖 自动化 · 运行配置
+# 只改这个文件就能适配：换实例、换分辨率、换包名
+# ============================================================
+
+emulator:
+  manager: "D:/Games/MuMuPlayer-12.0/nx_main/MuMuManager.exe"
+  adb: "D:/Games/MuMuPlayer-12.0/shell/adb.exe"
+
+  instance:
+    # 优先按名字匹配（MuMu 多开时最稳）；名字对不上会回退到 index 并告警
+    # 当前实际实例：index=0，名字「MuMu安卓设备」（原「爆炒江湖」已被改名/重建）
+    name: "MuMu安卓设备"
+    # 名字找不到时按索引
+    index: 0
+
+  # 启动后等待安卓开机完成的超时（秒）
+  boot_timeout: 180
+  # 静默启动：启动后自动最小化到任务栏，不在前台弹出窗口
+  silent_launch: true
+
+game:
+  # 游戏包名，留空则只做模拟器层面操作（可用 python main.py --check 查看前台包名）
+  package: "com.pook.foodgame"
+  # 启动 Activity，留空则用 monkey 启动
+  activity: ".icondefault"
+  launch_timeout: 120
+
+screen:
+  # 模拟器分辨率（竖屏），模板与坐标都基于这个尺寸
+  width: 720
+  height: 1280
+
+loop:
+  # 常规轮询间隔（秒）
+  interval: 1.0
+  # 判定为空闲时的轮询间隔（秒）
+  idle_interval: 10.0
+  # 画面长时间不变视为卡住（秒）
+  stuck_seconds: 90
+  # 点击随机偏移（像素），避免每次都点同一个点
+  click_jitter: 3
+  # 启动时的初始状态（主页面 Homepage）
+  start_state: home
+
+ocr:
+  enabled: true
+
+popup:
+  # 通用弹窗的关闭按钮模板名（放在 templates/ 下，不带 .png）
+  close_templates: ["btn_close", "btn_confirm", "btn_cancel"]
+  # 两次弹窗点击的最小间隔（秒），防止连点
+  cooldown: 3.0
+
+log:
+  level: INFO
+  keep_days: 7

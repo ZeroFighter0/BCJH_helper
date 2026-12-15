@@ -1,0 +1,11 @@
+adbutils>=2.0
+opencv-python-headless>=4.9
+numpy>=1.26
+PyYAML>=6.0
+Pillow>=10.0
+
+# ---- OCR（可选）----
+# 安装失败不影响找图/点击等核心功能，ocr.enabled 保持 false 即可。
+# rapidocr 依赖 onnxruntime；Python 3.14 若没有官方 wheel，可改装 onnxruntime-windowsml
+rapidocr>=3.0
+onnxruntime>=1.20
