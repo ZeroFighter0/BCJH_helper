@@ -5,17 +5,25 @@ import contextlib
 import ctypes
 import io
 import logging
+import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from .config import Config
-from .flow.scheduler import TIME_FMT, load_schedule
+from .flow.scheduler import (
+    TIME_FMT,
+    load_restart_settings,
+    load_schedule,
+    save_restart_settings,
+    update_next_run,
+)
 
 MAX_LOG_LINES = 1500
 
@@ -122,9 +130,11 @@ class App:
         grp_feat.pack(fill=tk.X, pady=(0, 8))
         self.btn_scheduler = ttk.Button(grp_feat, text="▶ 启动调度器", command=self._toggle_scheduler)
         self.btn_scheduler.pack(fill=tk.X, pady=3)
-        self._add_btn(grp_feat, "重启设置", lambda: self._start_engine("restart_setup", False, False, "重启设置"))
-        self._add_btn(grp_feat, "开业", lambda: self._start_engine("home", False, True, "开业"))
+        self._add_btn(grp_feat, "重启设置 ▾", self._open_restart_settings, lock_task=False)
+        self._add_btn(grp_feat, "开业 ▾", self._open_open_settings, lock_task=False)
         self._add_btn(grp_feat, "探索", lambda: self._start_engine("harvest_home", False, True, "探索"))
+        self._add_btn(grp_feat, "每日奖励", lambda: self._start_engine("daily_reward_home", False, True, "每日奖励"))
+        self._add_btn(grp_feat, "每周奖励", lambda: self._start_engine("weekly_reward_home", False, True, "每周奖励"))
 
         grp_test = ttk.LabelFrame(left, text="测试脚本", padding=8)
         grp_test.pack(fill=tk.X, pady=(0, 8))
@@ -136,6 +146,7 @@ class App:
         self.btn_stop.pack(fill=tk.X, pady=3)
         self._add_btn(grp_ctrl, "环境自检", lambda: self._run_utility("环境自检", self._check_fn))
         self._add_btn(grp_ctrl, "模板工作台", self._open_studio, lock_task=False)
+        self._add_btn(grp_ctrl, "更新", lambda: self._run_utility("检查更新", self._check_and_pull_update))
 
         row_emu = ttk.Frame(grp_ctrl)
         row_emu.pack(fill=tk.X, pady=(4, 0))
@@ -156,7 +167,7 @@ class App:
         grp_sched.grid(row=0, column=0, sticky="ew", pady=(0, 8))
 
         cols = ("task", "status", "next_time", "remain")
-        self.tree = ttk.Treeview(grp_sched, columns=cols, show="headings", height=4)
+        self.tree = ttk.Treeview(grp_sched, columns=cols, show="headings", height=5)
         self.tree.heading("task", text="任务")
         self.tree.heading("status", text="状态")
         self.tree.heading("next_time", text="下次执行时间")
@@ -170,6 +181,8 @@ class App:
         self.tree.insert("", tk.END, iid="restart", values=("重启设置 (restart)", "未运行", "-", "-"))
         self.tree.insert("", tk.END, iid="open", values=("开业 (open)", "未运行", "-", "-"))
         self.tree.insert("", tk.END, iid="explore", values=("探索 (explore)", "未运行", "-", "-"))
+        self.tree.insert("", tk.END, iid="daily_reward", values=("每日奖励 (daily_reward)", "未运行", "-", "-"))
+        self.tree.insert("", tk.END, iid="weekly_reward", values=("每周奖励 (weekly_reward)", "未运行", "-", "-"))
 
         grp_log = ttk.LabelFrame(right, text="运行日志", padding=6)
         grp_log.grid(row=1, column=0, sticky="nsew")
@@ -259,6 +272,8 @@ class App:
                     ("restart", "重启设置 (restart)"),
                     ("open", "开业 (open)"),
                     ("explore", "探索 (explore)"),
+                    ("daily_reward", "每日奖励 (daily_reward)"),
+                    ("weekly_reward", "每周奖励 (weekly_reward)"),
                 ),
                 key=lambda item: sched[item[0]],
             )
@@ -280,6 +295,10 @@ class App:
                         st_str = "执行中"
                     elif key == "explore" and cur_state.startswith("harvest_"):
                         st_str = "执行中"
+                    elif key == "daily_reward" and cur_state.startswith("daily_reward_"):
+                        st_str = "执行中"
+                    elif key == "weekly_reward" and cur_state.startswith("weekly_reward_"):
+                        st_str = "执行中"
                     else:
                         st_str = "等待中"
                 else:
@@ -299,6 +318,117 @@ class App:
         self.root.after(1000, self._refresh_queue)
 
     # ------------------------------------------------------------------ 任务控制
+    def _open_restart_settings(self) -> None:
+        """弹出「重启设置」二次菜单，用于修改重启间隔与重启提前间隔。"""
+        sched_path = self.cfg.root / "config" / "user.yaml"
+        interval_min, lead_min = load_restart_settings(sched_path)
+
+        win = tk.Toplevel(self.root)
+        win.title("重启设置")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        def _fmt_num(v: float) -> str:
+            return str(int(v)) if v == int(v) else f"{v:g}"
+
+        var_interval = tk.StringVar(value=_fmt_num(interval_min))
+        var_lead = tk.StringVar(value=_fmt_num(lead_min))
+
+        ttk.Label(frm, text="重启间隔（分钟）：").grid(row=0, column=0, sticky="w", pady=6)
+        ent_interval = ttk.Entry(frm, textvariable=var_interval, width=14)
+        ent_interval.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=6)
+        ttk.Label(frm, text="超过该间隔自动休眠关模拟器", foreground="#666666").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+
+        ttk.Label(frm, text="重启提前间隔（分钟）：").grid(row=2, column=0, sticky="w", pady=6)
+        ent_lead = ttk.Entry(frm, textvariable=var_lead, width=14)
+        ent_lead.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=6)
+        ttk.Label(frm, text="在下次任务前多少分钟唤醒重启", foreground="#666666").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(0, 10)
+        )
+
+        def _save() -> bool:
+            try:
+                iv = float(var_interval.get().strip())
+                ld = float(var_lead.get().strip())
+            except ValueError:
+                messagebox.showerror("输入错误", "请输入有效的数字（单位：分钟）", parent=win)
+                return False
+            if iv < 0 or ld < 0:
+                messagebox.showerror("输入错误", "间隔时间不能为负数", parent=win)
+                return False
+            if ld > iv and iv > 0:
+                messagebox.showerror("输入错误", "重启提前间隔不能大于重启间隔", parent=win)
+                return False
+            save_restart_settings(sched_path, iv, ld)
+            self._log_q.put(("INFO", f"重启设置已更新: 重启间隔={_fmt_num(iv)}分钟, 提前间隔={_fmt_num(ld)}分钟"))
+            win.destroy()
+            return True
+
+        def _run_now() -> None:
+            if not _save():
+                return
+            self._start_engine("restart_setup", False, False, "重启设置")
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Button(btns, text="保存设置", command=_save).pack(side=tk.LEFT, padx=(0, 6))
+        btn_run = ttk.Button(btns, text="立即执行一次", command=_run_now)
+        if self._worker and self._worker.is_alive():
+            btn_run.configure(state=tk.DISABLED)
+        btn_run.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT)
+
+        self._center_dialog(win)
+        ent_interval.focus_set()
+
+    def _center_dialog(self, win: tk.Toplevel) -> None:
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def _open_open_settings(self) -> None:
+        """弹出「开业」二次菜单，支持将下次开业时间重置为当前时间或立即执行。"""
+        sched_path = self.cfg.root / "config" / "user.yaml"
+        cur_next = load_schedule(sched_path)["open"]
+
+        win = tk.Toplevel(self.root)
+        win.title("开业设置")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(frm, text=f"当前下次开业时间：{cur_next.strftime(TIME_FMT)}").pack(anchor="w", pady=(0, 10))
+
+        def _reset_now() -> None:
+            dt = update_next_run(sched_path, "open", 0)
+            self._log_q.put(("INFO", f"已将「开业」下次执行时间重置为当前时间: {dt.strftime(TIME_FMT)}"))
+            win.destroy()
+
+        def _run_once() -> None:
+            win.destroy()
+            self._start_engine("home", False, True, "开业")
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="立即开业", command=_reset_now).pack(side=tk.LEFT, padx=(0, 6))
+        btn_run = ttk.Button(btns, text="立即执行一次", command=_run_once)
+        if self._worker and self._worker.is_alive():
+            btn_run.configure(state=tk.DISABLED)
+        btn_run.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT)
+
+        self._center_dialog(win)
+
     def _toggle_scheduler(self) -> None:
         if self._worker and self._worker.is_alive() and self._running_start_state == "scheduler":
             self._stop_engine()
@@ -382,6 +512,107 @@ class App:
 
         self._worker = threading.Thread(target=_worker, daemon=True)
         self._worker.start()
+
+    def _check_and_pull_update(self, cfg: Config) -> None:
+        """从 GitHub 远程检测更新并拉取最新代码（在后台线程中运行）。"""
+        git_exe = shutil.which("git")
+        if not git_exe:
+            print("更新失败：未检测到 git，请先安装 Git 并加入 PATH。")
+            self.root.after(0, lambda: messagebox.showerror("更新失败", "未检测到 git，请先安装 Git 并加入 PATH。"))
+            return
+
+        repo_dir = cfg.root
+        if not (repo_dir / ".git").exists():
+            print(f"更新失败：{repo_dir} 不是 Git 仓库。")
+            self.root.after(0, lambda: messagebox.showerror("更新失败", f"当前目录不是 Git 仓库：\n{repo_dir}"))
+            return
+
+        flags = 0x08000000 if os.name == "nt" else 0
+
+        def _git(*args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [git_exe, *args],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=flags,
+            )
+
+        print("正在连接 GitHub 检查更新 (git fetch origin)…")
+        r_fetch = _git("fetch", "origin", timeout=45.0)
+        if r_fetch.returncode != 0:
+            err = (r_fetch.stderr or r_fetch.stdout).strip() or "git fetch 失败"
+            print(f"检查更新失败：{err}")
+            self.root.after(0, lambda m=err: messagebox.showerror("检查更新失败", m))
+            return
+
+        r_branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+        branch = r_branch.stdout.strip() if r_branch.returncode == 0 and r_branch.stdout.strip() else "main"
+        upstream = f"origin/{branch}"
+
+        r_cnt = _git("rev-list", "--count", f"HEAD..{upstream}")
+        if r_cnt.returncode != 0:
+            err = (r_cnt.stderr or r_cnt.stdout).strip() or f"未找到远程分支 {upstream}"
+            print(f"检查更新失败：{err}")
+            self.root.after(0, lambda m=err: messagebox.showerror("检查更新失败", m))
+            return
+
+        behind = int((r_cnt.stdout or "0").strip() or "0")
+        r_head = _git("log", "-1", "--oneline", "HEAD")
+        head_info = r_head.stdout.strip() if r_head.returncode == 0 else ""
+
+        if behind == 0:
+            print(f"当前已是最新版本 ({branch}: {head_info})")
+            self.root.after(0, lambda: messagebox.showinfo("检查更新", f"当前已是最新版本！\n({branch}: {head_info})"))
+            return
+
+        r_log = _git("log", "--oneline", f"HEAD..{upstream}")
+        changes = r_log.stdout.strip()
+        print(f"发现 {behind} 个新提交：\n{changes}")
+
+        r_pull = _git("pull", "--ff-only", "origin", branch, timeout=60.0)
+        stashed = False
+        if r_pull.returncode != 0:
+            err_pull = (r_pull.stderr or r_pull.stdout).strip()
+            if "local changes" in err_pull.lower() or "overwritten by merge" in err_pull.lower():
+                print("检测到本地已跟踪文件存在修改，暂存后再拉取更新…")
+                r_stash = _git("stash", "push", "-m", "bcjh-auto-update")
+                if r_stash.returncode == 0 and "no local changes" not in (r_stash.stdout or "").lower():
+                    stashed = True
+                r_pull = _git("pull", "--ff-only", "origin", branch, timeout=60.0)
+
+        if r_pull.returncode != 0:
+            if stashed:
+                _git("stash", "pop")
+            err = (r_pull.stderr or r_pull.stdout).strip() or "git pull 失败"
+            print(f"拉取更新失败：{err}")
+            self.root.after(0, lambda m=err: messagebox.showerror("拉取更新失败", m))
+            return
+
+        if stashed:
+            r_pop = _git("stash", "pop")
+            if r_pop.returncode != 0:
+                print(f"警告：已拉取更新，但恢复本地修改时出现冲突：\n{r_pop.stderr or r_pop.stdout}")
+                self.root.after(
+                    0,
+                    lambda: messagebox.showwarning(
+                        "更新完成（存在冲突）",
+                        f"已拉取 {behind} 个新提交，但恢复本地修改时存在冲突，请检查日志并重启控制台。",
+                    ),
+                )
+                return
+
+        print(f"更新完成！已从 {upstream} 拉取 {behind} 个提交，请重启控制台以使新代码生效。")
+        self.root.after(
+            0,
+            lambda: messagebox.showinfo(
+                "更新完成",
+                f"已成功从 GitHub 拉取 {behind} 个新提交！\n请关闭并重新打开控制台以生效。",
+            ),
+        )
 
     def _open_studio(self) -> None:
         studio_exe = self.cfg.root / "Studio" / "Studio.exe"

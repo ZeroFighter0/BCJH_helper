@@ -13,7 +13,7 @@ from ..vision.ocr import Ocr
 from . import states as _states  # noqa: F401  触发状态注册
 from .context import Ctx
 from .popup import PopupHandler
-from .states import STATES
+from .states import STATES, launch_and_verify_game
 
 
 class Engine:
@@ -116,9 +116,9 @@ class Engine:
         self.ctx.data["standalone_restart"] = (self.state == "restart_setup")
         self._ensure_game()
         if self.ctx.data.get("game_just_started") and self.state not in ("scheduler", "restart_setup"):
-            self.log.info("游戏刚启动，等待 25 秒后再开始截图检测「开始游戏」…")
+            self.log.info("游戏已启动，等待 20 秒后再开始截图检测「开始游戏」…")
             self.ctx.data["game_just_started"] = False
-            self.wait_stop(25.0)
+            self.wait_stop(20.0)
             self.state = "restart_wait_start_game"
             self.ctx.state = self.state
 
@@ -131,13 +131,20 @@ class Engine:
         if cur == pkg:
             self.log.info("游戏已在前台: %s", pkg)
             return
-        self.log.info("当前前台 %s，启动游戏 %s", cur or "?", pkg)
-        self.dev.start_app(pkg, str(self.cfg.game.activity or ""))
-        self.ctx.data["game_just_started"] = True
-        if self.dev.wait_app(pkg, timeout=float(self.cfg.game.launch_timeout)):
-            self.log.info("游戏已启动")
-        else:
-            self.log.error("游戏启动超时，请检查包名/Activity")
+        self.log.info("当前前台 %s，准备启动游戏 %s", cur or "?", pkg)
+        ok = launch_and_verify_game(
+            self.dev,
+            self.mumu,
+            pkg,
+            str(self.cfg.game.activity or ""),
+            self.wait_stop,
+            self.log,
+        )
+        self.ctx.data["game_just_started"] = ok
+        if not ok:
+            self.log.error("多次启动游戏仍未进入前台，交由重启流程处理")
+            self.state = "restart_setup"
+            self.ctx.state = "restart_setup"
 
     # ------------------------------------------------------------------ 单步
     def capture(self) -> Frame:

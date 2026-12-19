@@ -19,9 +19,12 @@ from .context import Ctx
 from .scheduler import (
     TIME_FMT,
     has_claimed_daily_gift,
+    load_restart_settings,
     load_schedule,
     mark_daily_gift_claimed,
     save_schedule,
+    set_next_utc8_midnight,
+    set_next_utc8_monday_midnight,
     update_next_run,
 )
 
@@ -43,8 +46,19 @@ DRAG_LEFT_EXTRA = 100
 
 # 启动封面「开始游戏」按钮（中心约 361, 954）
 ROI_START_GAME = (200, 880, 520, 1030)
+# 错误弹窗区域（Error502 / ErrorConfirm）
+ROI_ERROR_POPUP = (80, 450, 640, 820)
 # 每日签到弹窗「耶！」按钮（DailyGiftYeah，中心约 357, 708）
 ROI_DAILY_GIFT_YEAH = (220, 630, 490, 780)
+# 每日奖励「呼之玉出」(YuStore) 与「每日福利」(DailyYu / DailyYuYeah)
+ROI_YU_STORE = (580, 240, 720, 360)
+ROI_DAILY_YU = (100, 1110, 280, 1220)
+ROI_DAILY_YU_YEAH = (230, 770, 490, 920)
+# 每周奖励「限时礼包」(BundleStore) /「每周免费礼包」(FreeWeeklyGift) /「太棒了」(WeeklyGiftYeah) /「返回」(BundleBack2Home)
+ROI_BUNDLE_STORE = (580, 130, 720, 240)
+ROI_FREE_WEEKLY_GIFT = (80, 700, 260, 820)
+ROI_WEEKLY_GIFT_YEAH = (250, 810, 490, 960)
+ROI_BUNDLE_BACK = (620, 80, 720, 200)
 RESTART_INTERVAL_SECS = 86400
 
 # 主页「开业」牌匾（默认主题，已裁掉角标，53×21；兼容主页上下偏移 ~826..867）
@@ -53,6 +67,10 @@ ROI_OPEN = (280, 790, 435, 910)
 ROI_SKIP_GUEST = (460, 1175, 655, 1275)
 # 结束开业结算弹窗「不客气啦」（中心约 360, 1045）
 ROI_BUKEQILA = (210, 990, 510, 1100)
+# 结束开业「一键收玉」(1ClickYu，中心约 375, 1158)
+ROI_1CLICK_YU = (280, 1080, 470, 1230)
+# 结束开业「收下啦」(ShouYu，中心约 364, 897)
+ROI_SHOU_YU = (230, 820, 500, 970)
 # 开业阶段 1：配菜页右下角「确认菜单」（中心约 565, 1228）
 ROI_CONFIRM_MENU = (440, 1165, 690, 1280)
 # 开业阶段 2：今日菜单弹窗底部「开始营业」（中心约 353, 1226）
@@ -233,28 +251,31 @@ def home(ctx: Ctx):
 
 
 SCHEDULER_LOG_INTERVAL = 300.0
-SLEEP_THRESHOLD_SECS = 12 * 60
-SLEEP_WAKE_LEAD_SECS = 120
 
 
 def _sleep_control(ctx: Ctx, sched_path: Path, sched: dict[str, datetime], now: datetime) -> None:
-    """隐式休眠控制：距最近任务超过 12 分钟时，提前 120s 安排重启并关闭游戏与模拟器。"""
+    """隐式休眠控制：距最近任务超过重启间隔时，提前设定分钟数安排重启并关闭游戏与模拟器。"""
+    interval_min, lead_min = load_restart_settings(sched_path)
+    threshold_secs = interval_min * 60.0
+    lead_secs = lead_min * 60.0
+
     earliest_task, earliest_dt = min(sched.items(), key=lambda kv: kv[1])
     gap = (earliest_dt - now).total_seconds()
-    if gap <= SLEEP_THRESHOLD_SECS:
+    if gap <= threshold_secs:
         return
 
     if earliest_task != "restart":
-        wake_dt = earliest_dt - timedelta(seconds=SLEEP_WAKE_LEAD_SECS)
+        wake_dt = earliest_dt - timedelta(seconds=lead_secs)
         if abs((sched["restart"] - wake_dt).total_seconds()) > 5:
             sched["restart"] = wake_dt
             save_schedule(sched_path, sched)
             ctx.log.info(
-                "休眠控制：距下次「%s」还有 %.0f 秒（>12分钟），已将重启时间设为 %s（提前 %ds）",
+                "休眠控制：距下次「%s」还有 %.0f 秒（>%.1f分钟），已将重启时间设为 %s（提前 %.1f 分钟）",
                 earliest_task,
                 gap,
+                interval_min,
                 wake_dt.strftime(TIME_FMT),
-                SLEEP_WAKE_LEAD_SECS,
+                lead_min,
             )
 
     pkg = str(ctx.cfg.game.package or "")
@@ -290,8 +311,21 @@ def scheduler(ctx: Ctx):
             if task_key == "restart":
                 ctx.log.info("调度器触发「重启设置」(计划 %s <= 当前 %s)", next_dt.strftime(TIME_FMT), now.strftime(TIME_FMT))
                 return "restart_setup"
-            if ctx.dev is None or (ctx.mumu is not None and not ctx.mumu.is_running()):
-                ctx.log.info("调度器触发「%s」，但模拟器/设备未就绪，先执行重启设置", task_key)
+            if ctx.mumu is not None and not ctx.mumu.is_running():
+                ctx.log.info("调度器触发「%s」，但模拟器未启动，先执行重启设置", task_key)
+                return "restart_setup"
+            if ctx.dev is None and ctx.mumu is not None:
+                try:
+                    serial = ctx.mumu.serial
+                    if serial:
+                        dev = Device(serial, ctx.cfg.adb).connect()
+                        ctx.dev = dev
+                        if ctx.engine is not None:
+                            ctx.engine.dev = dev
+                except Exception as e:
+                    ctx.log.warning("调度器连接已运行的模拟器失败: %s", e)
+            if ctx.dev is None:
+                ctx.log.info("调度器触发「%s」，但设备未就绪，先执行重启设置", task_key)
                 return "restart_setup"
             if task_key == "open":
                 ctx.log.info("调度器触发「开业」(计划 %s <= 当前 %s)", next_dt.strftime(TIME_FMT), now.strftime(TIME_FMT))
@@ -299,6 +333,12 @@ def scheduler(ctx: Ctx):
             if task_key == "explore":
                 ctx.log.info("调度器触发「探索」(计划 %s <= 当前 %s)", next_dt.strftime(TIME_FMT), now.strftime(TIME_FMT))
                 return "harvest_home"
+            if task_key == "daily_reward":
+                ctx.log.info("调度器触发「每日奖励」(计划 %s <= 当前 %s)", next_dt.strftime(TIME_FMT), now.strftime(TIME_FMT))
+                return "daily_reward_home"
+            if task_key == "weekly_reward":
+                ctx.log.info("调度器触发「每周奖励」(计划 %s <= 当前 %s)", next_dt.strftime(TIME_FMT), now.strftime(TIME_FMT))
+                return "weekly_reward_home"
 
     _sleep_control(ctx, sched_path, sched, now)
     sched = load_schedule(sched_path)
@@ -315,6 +355,35 @@ def scheduler(ctx: Ctx):
 
 
 # ====================================================================== 重启设置
+def launch_and_verify_game(
+    dev: Device,
+    mumu,
+    pkg: str,
+    activity: str,
+    sleep_fn,
+    log,
+    max_attempts: int = 3,
+) -> bool:
+    """启动游戏并在 5 秒后检测是否在前台运行，未启动则再次启动。"""
+    for attempt in range(1, max_attempts + 1):
+        if attempt == 1:
+            log.info("启动游戏 %s", pkg)
+            dev.start_app(pkg, activity)
+        else:
+            log.warning("游戏未成功启动，第 %d/%d 次重新启动 %s", attempt, max_attempts, pkg)
+            if mumu is not None:
+                mumu.launch_app(pkg)
+            else:
+                dev.start_app(pkg, activity)
+        sleep_fn(5.0)
+        cur = dev.app_current()
+        if cur == pkg:
+            log.info("启动后 5 秒检测：游戏已正确启动 (%s)", pkg)
+            return True
+        log.warning("启动后 5 秒检测：游戏未在前台 (当前: %s)", cur or "桌面")
+    return False
+
+
 @state("restart_setup")
 def restart_setup(ctx: Ctx):
     """重启设置第 1 步：按「模拟器是否启动 > 游戏本体是否启动 > 是否处于主页」顺序判断并恢复。"""
@@ -347,24 +416,38 @@ def restart_setup(ctx: Ctx):
     if not just_started and pkg and ctx.dev is not None:
         cur = ctx.dev.app_current()
         if cur != pkg:
-            ctx.log.info("重启设置：游戏未在前台(%s)，启动游戏 %s", cur or "桌面", pkg)
-            ctx.dev.start_app(pkg, str(ctx.cfg.game.activity or ""))
-            if not ctx.dev.wait_app(pkg, timeout=20):
-                ctx.log.warning("重启设置：am start 未能置顶游戏，改用 MuMuManager 启动 %s", pkg)
-                if ctx.mumu is not None:
-                    ctx.mumu.launch_app(pkg)
-                else:
-                    ctx.dev.start_app(pkg, "")
-                ctx.dev.wait_app(pkg, timeout=float(ctx.cfg.game.launch_timeout))
+            ctx.log.info("重启设置：游戏未在前台(%s)，准备启动游戏 %s", cur or "桌面", pkg)
+            if not launch_and_verify_game(
+                ctx.dev,
+                ctx.mumu,
+                pkg,
+                str(ctx.cfg.game.activity or ""),
+                ctx.sleep,
+                ctx.log,
+            ):
+                ctx.log.error("重启设置：多次启动游戏仍未进入前台，下一轮重试")
+                return None
             just_started = True
 
     if just_started:
-        ctx.log.info("重启设置：游戏刚启动，等待 25 秒后开始截图检测「开始游戏」…")
+        ctx.log.info("重启设置：游戏已启动，等待 20 秒后开始截图检测「开始游戏」…")
+        ctx.sleep(20.0)
+        return "restart_wait_start_game"
+
+    # 3. 模拟器和游戏均已启动：先匹配错误弹窗，再判断是否处于主页
+    ctx.capture()
+    m_err = ctx.find("Error502", roi=ROI_ERROR_POPUP, threshold=0.85)
+    if m_err is not None:
+        ctx.log.warning("重启设置：检测到「Error502」错误弹窗 (%.2f)", m_err.score)
+        m_confirm = ctx.find("ErrorConfirm", roi=ROI_ERROR_POPUP, threshold=0.85)
+        if m_confirm is not None:
+            ctx.log.info("重启设置：点击「ErrorConfirm」(%.2f)，等待 25 秒后检测「开始游戏」…", m_confirm.score)
+            ctx.tap_match(m_confirm)
+        else:
+            ctx.log.warning("重启设置：未匹配到「ErrorConfirm」，仍等待 25 秒后检测「开始游戏」…")
         ctx.sleep(25.0)
         return "restart_wait_start_game"
 
-    # 3. 是否处于主页
-    ctx.capture()
     if on_homepage(ctx):
         ctx.log.info("重启设置：游戏已在主页面，直接进行主页与主题检查")
         return "restart_check_theme"
@@ -606,7 +689,42 @@ def open_ending_bukeqila(ctx: Ctx):
         ctx.log.warning("「不客气啦」仍在，点击未生效，下一轮重试")
         return None
 
-    ctx.log.info("点击「不客气啦」 → 退回开业阶段 (%.2f)", m.score)
+    m_yu = ctx.find("1ClickYu", roi=ROI_1CLICK_YU, threshold=0.85)
+    if m_yu is not None:
+        ctx.log.info("点击「不客气啦」(%.2f) → 检测到「一键收玉」(%.2f)，点击并等待 5 秒…", m.score, m_yu.score)
+        ctx.tap_match(m_yu)
+        ctx.sleep(5.0)
+        ctx.capture()
+        return "open_ending_shou_yu"
+
+    ctx.log.info("点击「不客气啦」 → 未见「一键收玉」，进入退回开业阶段 (%.2f)", m.score)
+    return "open_ending_back"
+
+
+@state("open_ending_shou_yu")
+def open_ending_shou_yu(ctx: Ctx):
+    """结束开业阶段 1.5：点击收玉弹窗「收下啦」(ShouYu)，之后退回开业/主页。"""
+    m = ctx.find("ShouYu", roi=ROI_SHOU_YU, threshold=0.88)
+    if m is None:
+        retries = int(ctx.data.get("open_retries", 0)) + 1
+        ctx.data["open_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「收下啦」按钮 (%d/3)", retries)
+            return None
+
+        ctx.data["open_retries"] = 0
+        ctx.log.warning("未找到「收下啦」，尝试继续退回开业阶段")
+        return "open_ending_back"
+
+    ctx.data["open_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    if ctx.find("ShouYu", roi=ROI_SHOU_YU, threshold=0.88) is not None:
+        ctx.log.warning("「收下啦」仍在，点击未生效，下一轮重试")
+        return None
+
+    ctx.log.info("点击「收下啦」 → 退回开业阶段 (%.2f)", m.score)
     return "open_ending_back"
 
 
@@ -633,7 +751,7 @@ def open_ending_back(ctx: Ctx):
 
     ctx.data["open_retries"] = 0
     ctx.tap_match(m)
-    ctx.sleep(1.0)
+    ctx.sleep(3.0)
     ctx.capture()
     if on_homepage(ctx):
         ctx.data["open_status"] = "未开业"
@@ -943,3 +1061,318 @@ def harvest_back_home(ctx: Ctx):
 def harvest_done(ctx: Ctx):
     """收菜结束占位：交还调度器。"""
     return "scheduler"
+
+
+# ====================================================================== 每日奖励流程
+@state("daily_reward_home")
+def daily_reward_home(ctx: Ctx):
+    """每日奖励第 1 步：在主页面点击「集市」(Market)。"""
+    if not on_homepage(ctx):
+        ctx.log.warning("不在主页面，等待或重试")
+        return None
+
+    m = ctx.find("Market", threshold=0.85)
+    if m is None:
+        avatar = ctx.find("ProfilePic_Shali", roi=ROI_AVATAR, threshold=0.90)
+        if avatar is not None and not ctx.data.get("daily_reward_reset_tried"):
+            ctx.log.info("未检测到「集市」按钮，点击头像并点右侧 300px 重置主页位置")
+            ctx.tap_match(avatar)
+            ctx.sleep(1.0)
+            ctx.capture()
+            if in_player_info(ctx):
+                reset_x = min(int(ctx.cfg.screen.width) - 5, avatar.x + 300)
+                ctx.tap(reset_x, avatar.y)
+                ctx.sleep(1.0)
+                ctx.data["daily_reward_reset_tried"] = True
+            return None
+        ctx.log.warning("在主页未匹配到「集市」按钮，稍后重试")
+        ctx.data["daily_reward_reset_tried"] = False
+        return None
+
+    ctx.data["daily_reward_reset_tried"] = False
+    ctx.data["daily_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「集市」 → 一键全买阶段 (%.2f)", m.score)
+    return "daily_reward_all_buy"
+
+
+@state("daily_reward_all_buy")
+def daily_reward_all_buy(ctx: Ctx):
+    """每日奖励第 2 步：点击「一键全买」(1ClickAllBuy)。"""
+    m = ctx.find("1ClickAllBuy", threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+        ctx.data["daily_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「一键全买」按钮 (%d/3)", retries)
+            return None
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.warning("未找到「一键全买」按钮，返回主页")
+        return "daily_reward_back_home"
+
+    ctx.data["daily_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「一键全买」 → 确认购买阶段 (%.2f)", m.score)
+    return "daily_reward_confirm"
+
+
+@state("daily_reward_confirm")
+def daily_reward_confirm(ctx: Ctx):
+    """每日奖励第 3 步：点击「确认购买」(BuyConfirm)。"""
+    m = ctx.find("BuyConfirm", threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+        ctx.data["daily_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「确认购买」按钮 (%d/3)", retries)
+            return None
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.info("未找到「确认购买」按钮，直接返回主页")
+        return "daily_reward_back_home"
+
+    ctx.data["daily_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「确认购买」 → 返回主页阶段 (%.2f)", m.score)
+    return "daily_reward_back_home"
+
+
+@state("daily_reward_back_home")
+def daily_reward_back_home(ctx: Ctx):
+    """每日奖励第 4 步：从集市点击头像右侧回到主页，然后进入呼之玉出流程。"""
+    if on_homepage(ctx):
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.info("集市已返回主页 → 点击「呼之玉出」(YuStore)")
+        return "daily_reward_yu_store"
+
+    avatar = ctx.find("ProfilePic_Shali", roi=ROI_AVATAR, threshold=0.90)
+    reset_x = min(int(ctx.cfg.screen.width) - 5, (avatar.x + 300) if avatar else 350)
+    reset_y = avatar.y if avatar else 51
+    ctx.tap(reset_x, reset_y)
+    ctx.sleep(1.0)
+    ctx.capture()
+    if on_homepage(ctx):
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.info("点击头像右侧返回主页 → 点击「呼之玉出」(YuStore)")
+        return "daily_reward_yu_store"
+
+    retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+    ctx.data["daily_reward_retries"] = retries
+    if retries < 3:
+        ctx.log.warning("点击头像右侧后未确认主页，重试 (%d/3)", retries)
+        return None
+
+    ctx.data["daily_reward_retries"] = 0
+    ctx.log.warning("集市返回主页超时，交给 unknown 重新判断")
+    return "unknown"
+
+
+@state("daily_reward_yu_store")
+def daily_reward_yu_store(ctx: Ctx):
+    """每日奖励第 5 步：在主页点击「呼之玉出」(YuStore)。"""
+    m = ctx.find("YuStore", roi=ROI_YU_STORE, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+        ctx.data["daily_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「呼之玉出」按钮 (%d/3)", retries)
+            return None
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.warning("未找到「呼之玉出」按钮，结束每日奖励")
+        return "daily_reward_yu_back_home"
+
+    ctx.data["daily_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「呼之玉出」 → 每日福利阶段 (%.2f)", m.score)
+    return "daily_reward_daily_yu"
+
+
+@state("daily_reward_daily_yu")
+def daily_reward_daily_yu(ctx: Ctx):
+    """每日奖励第 6 步：点击「每日福利」(DailyYu) 上方 50pt。"""
+    m = ctx.find("DailyYu", roi=ROI_DAILY_YU, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+        ctx.data["daily_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「每日福利」按钮 (%d/3)", retries)
+            return None
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.warning("未找到「每日福利」按钮，返回主页")
+        return "daily_reward_yu_back_home"
+
+    ctx.data["daily_reward_retries"] = 0
+    tap_y = max(5, m.y - 50)
+    ctx.tap(m.x, tap_y)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「每日福利」上方 50pt (%d, %d) → 每日福利耶阶段 (%.2f)", m.x, tap_y, m.score)
+    return "daily_reward_daily_yu_yeah"
+
+
+@state("daily_reward_daily_yu_yeah")
+def daily_reward_daily_yu_yeah(ctx: Ctx):
+    """每日奖励第 7 步：点击「每日福利耶」(DailyYuYeah)。"""
+    m = ctx.find("DailyYuYeah", roi=ROI_DAILY_YU_YEAH, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+        ctx.data["daily_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「每日福利耶」按钮 (%d/3)", retries)
+            return None
+        ctx.data["daily_reward_retries"] = 0
+        ctx.log.info("未找到「每日福利耶」按钮，返回主页")
+        return "daily_reward_yu_back_home"
+
+    ctx.data["daily_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「每日福利耶」 → 返回主页阶段 (%.2f)", m.score)
+    return "daily_reward_yu_back_home"
+
+
+@state("daily_reward_yu_back_home")
+def daily_reward_yu_back_home(ctx: Ctx):
+    """每日奖励第 8 步：点击头像右侧返回主页，并设定下次执行时间为次日 0 时（UTC+8）。"""
+    sched_path = ctx.cfg.root / "config" / "user.yaml"
+    if on_homepage(ctx):
+        ctx.data["daily_reward_retries"] = 0
+        next_dt = set_next_utc8_midnight(sched_path, "daily_reward")
+        ctx.log.info("每日奖励已完成，下次执行时间设为 %s", next_dt.strftime(TIME_FMT))
+        return "scheduler"
+
+    avatar = ctx.find("ProfilePic_Shali", roi=ROI_AVATAR, threshold=0.90)
+    reset_x = min(int(ctx.cfg.screen.width) - 5, (avatar.x + 300) if avatar else 350)
+    reset_y = avatar.y if avatar else 51
+    ctx.tap(reset_x, reset_y)
+    ctx.sleep(1.0)
+    ctx.capture()
+    if on_homepage(ctx):
+        ctx.data["daily_reward_retries"] = 0
+        next_dt = set_next_utc8_midnight(sched_path, "daily_reward")
+        ctx.log.info("点击头像右侧返回主页，下次每日奖励时间设为 %s", next_dt.strftime(TIME_FMT))
+        return "scheduler"
+
+    retries = int(ctx.data.get("daily_reward_retries", 0)) + 1
+    ctx.data["daily_reward_retries"] = retries
+    if retries < 3:
+        ctx.log.warning("点击头像右侧后未确认主页，重试 (%d/3)", retries)
+        return None
+
+    ctx.data["daily_reward_retries"] = 0
+    next_dt = set_next_utc8_midnight(sched_path, "daily_reward")
+    ctx.log.warning("返回主页超时，仍将下次每日奖励时间设为 %s，交由调度器处理", next_dt.strftime(TIME_FMT))
+    return "scheduler"
+
+
+# ====================================================================== 每周奖励流程
+@state("weekly_reward_home")
+def weekly_reward_home(ctx: Ctx):
+    """每周奖励第 1 步：在主页面点击「限时礼包」(BundleStore)。"""
+    if not on_homepage(ctx):
+        ctx.log.warning("不在主页面，等待或重试")
+        return None
+
+    m = ctx.find("BundleStore", roi=ROI_BUNDLE_STORE, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("weekly_reward_retries", 0)) + 1
+        ctx.data["weekly_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「限时礼包」按钮 (%d/3)", retries)
+            return None
+        ctx.data["weekly_reward_retries"] = 0
+        ctx.log.warning("未找到「限时礼包」按钮，交给 unknown 重新判断")
+        return "unknown"
+
+    ctx.data["weekly_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「限时礼包」 → 每周免费礼包阶段 (%.2f)", m.score)
+    return "weekly_reward_free_gift"
+
+
+@state("weekly_reward_free_gift")
+def weekly_reward_free_gift(ctx: Ctx):
+    """每周奖励第 2 步：点击「每周免费礼包」(FreeWeeklyGift)，未检测到则直接返回主页。"""
+    m = ctx.find("FreeWeeklyGift", roi=ROI_FREE_WEEKLY_GIFT, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("weekly_reward_retries", 0)) + 1
+        ctx.data["weekly_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「每周免费礼包」按钮 (%d/3)", retries)
+            return None
+        ctx.data["weekly_reward_retries"] = 0
+        ctx.log.info("未检测到「每周免费礼包」，直接点击礼包返回主页")
+        return "weekly_reward_back_home"
+
+    ctx.data["weekly_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「每周免费礼包」 → 太棒了阶段 (%.2f)", m.score)
+    return "weekly_reward_yeah"
+
+
+@state("weekly_reward_yeah")
+def weekly_reward_yeah(ctx: Ctx):
+    """每周奖励第 3 步：点击「太棒了」(WeeklyGiftYeah)。"""
+    m = ctx.find("WeeklyGiftYeah", roi=ROI_WEEKLY_GIFT_YEAH, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("weekly_reward_retries", 0)) + 1
+        ctx.data["weekly_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「太棒了」按钮 (%d/3)", retries)
+            return None
+        ctx.data["weekly_reward_retries"] = 0
+        ctx.log.info("未找到「太棒了」按钮，直接返回主页")
+        return "weekly_reward_back_home"
+
+    ctx.data["weekly_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    ctx.log.info("点击「太棒了」 → 礼包返回主页阶段 (%.2f)", m.score)
+    return "weekly_reward_back_home"
+
+
+@state("weekly_reward_back_home")
+def weekly_reward_back_home(ctx: Ctx):
+    """每周奖励第 4 步：点击「礼包返回主页」(BundleBack2Home)，并设定下次执行时间为下周一 0 时（UTC+8）。"""
+    sched_path = ctx.cfg.root / "config" / "user.yaml"
+    if on_homepage(ctx):
+        ctx.data["weekly_reward_retries"] = 0
+        next_dt = set_next_utc8_monday_midnight(sched_path, "weekly_reward")
+        ctx.log.info("每周奖励已完成，下次执行时间设为 %s", next_dt.strftime(TIME_FMT))
+        return "scheduler"
+
+    m = ctx.find("BundleBack2Home", roi=ROI_BUNDLE_BACK, threshold=0.85)
+    if m is None:
+        retries = int(ctx.data.get("weekly_reward_retries", 0)) + 1
+        ctx.data["weekly_reward_retries"] = retries
+        if retries < 3:
+            ctx.log.debug("等待「礼包返回主页」按钮 (%d/3)", retries)
+            return None
+        ctx.data["weekly_reward_retries"] = 0
+        ctx.log.warning("未找到「礼包返回主页」按钮，交给 unknown 重新判断")
+        return "unknown"
+
+    ctx.data["weekly_reward_retries"] = 0
+    ctx.tap_match(m)
+    ctx.sleep(1.0)
+    ctx.capture()
+    if on_homepage(ctx):
+        next_dt = set_next_utc8_monday_midnight(sched_path, "weekly_reward")
+        ctx.log.info("点击「礼包返回主页」成功 (%.2f)，下次执行时间设为 %s", m.score, next_dt.strftime(TIME_FMT))
+        return "scheduler"
+
+    ctx.log.warning("点击「礼包返回主页」后未确认主页，下一轮重试")
+    return None

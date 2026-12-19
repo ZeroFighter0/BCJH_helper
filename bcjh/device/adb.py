@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -82,10 +83,15 @@ class Device:
                 last = e
                 self._dev = None
                 self.log.debug("连接未就绪 (%d/%d): %s", attempt, retries, e)
-                try:
-                    self._client.disconnect(self.serial)
-                except Exception:
-                    pass
+                msg = str(e).lower()
+                if "10061" in msg or "积极拒绝" in str(e) or "actively refused" in msg or "daemon" in msg:
+                    self.start_server()
+                    self.ensure_transport()
+                else:
+                    try:
+                        self._client.disconnect(self.serial)
+                    except Exception:
+                        pass
                 if attempt < retries:
                     time.sleep(1.5)
         raise DeviceError(f"ADB 连接失败({self.serial}): {last}")
@@ -123,32 +129,74 @@ class Device:
             return str(self.adb_path)
         return shutil.which("adb")
 
+    def _server_listening(self, timeout: float = 0.3) -> bool:
+        """快速探测 127.0.0.1:5037 是否有 adb server 监听，避免无谓触发 adb 隐式拉起。"""
+        try:
+            with socket.create_connection(("127.0.0.1", 5037), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def _adb_env(self) -> dict[str, str]:
+        """为 adb 子进程提供独立可写的 TEMP/TMP，避免系统 Temp\\adb.log 被占用或无权限导致启动失败。"""
+        env = dict(os.environ)
+        adb_tmp = Path(__file__).resolve().parents[2] / "logs" / "adb_tmp"
+        try:
+            adb_tmp.mkdir(parents=True, exist_ok=True)
+            env["TEMP"] = str(adb_tmp)
+            env["TMP"] = str(adb_tmp)
+        except Exception:
+            pass
+        return env
+
     def start_server(self, timeout: float = 20) -> bool:
-        """显式拉起 adb server。服务不在时 adbutils 会直接抛 10061，先拉起来再连。"""
+        """显式拉起 adb server。使用无窗口新进程组与 DEVNULL，避免 pythonw 下管道卡死。"""
+        if self._server_listening():
+            return True
         exe = self.adb_exe
         if not exe:
             return False
+        flags = _CREATE_NO_WINDOW
+        if os.name == "nt":
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        env = self._adb_env()
         try:
-            proc = subprocess.run(
-                [exe, "start-server"], capture_output=True, timeout=timeout,
-                creationflags=_CREATE_NO_WINDOW,
+            proc = subprocess.Popen(
+                [exe, "start-server"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                env=env,
             )
         except Exception as e:
-            self.log.warning("adb start-server 失败: %s", e)
+            self.log.warning("adb start-server 启动失败: %s", e)
             return False
-        text = ((proc.stdout or b"") + (proc.stderr or b"")).decode("utf-8", "replace").strip()
-        self.log.info("adb start-server: %s", text.splitlines()[-1] if text else proc.returncode)
-        return proc.returncode == 0
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._server_listening(0.3):
+                self.log.info("adb start-server: daemon started")
+                return True
+            rc = proc.poll()
+            if rc is not None and rc != 0:
+                self.log.warning("adb start-server 异常退出 (rc=%s)，尝试重启服务端", rc)
+                break
+            time.sleep(0.25)
+        if not self._server_listening(0.3):
+            self.log.warning("adb start-server 超时未监听 5037")
+            return False
+        return True
 
     def state(self, timeout: float = 5.0) -> str:
         """快速查传输状态：device / offline / daemon-down / error: xxx。
 
-        没有这个检查时，adb 的 `exec-out` 会一直等设备出现，卡满 30 秒超时才报错；
-        先花几十毫秒问一句 `get-state`，坏就立刻失败或重连。
+        先探测 5037 端口；若未监听直接返回 daemon-down，避免 `adb get-state` 隐式拉起服务时卡住管道。
         """
         exe = self.adb_exe
         if not exe:
             return "no-adb"
+        if not self._server_listening():
+            return "daemon-down"
 
         for _ in range(2):
             try:
@@ -184,7 +232,7 @@ class Device:
         st = self.state(timeout)
         if st == "device":
             return st
-        if st == "daemon-down":
+        if st in ("daemon-down", "starting", "timeout") or "10061" in st or "积极拒绝" in st:
             self.start_server()
         exe = self.adb_exe
         if exe:

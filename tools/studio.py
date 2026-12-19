@@ -259,7 +259,7 @@ class Studio:
             serial = mumu.serial
             if not serial:
                 raise RuntimeError("模拟器未启动或拿不到 ADB 端口（先 BCJH.exe --start）")
-            self._dev = Device(serial, cfg.adb).connect(retries=1)
+            self._dev = Device(serial, cfg.adb).connect(retries=2)
             return self._dev
 
     def _reset_device(self) -> None:
