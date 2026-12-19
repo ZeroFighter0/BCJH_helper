@@ -255,7 +255,7 @@ class Studio:
             if self._cfg is None:
                 self._cfg = config_mod.load(self.root_dir / "config.yaml")
             cfg = self._cfg
-            mumu = MuMu(cfg.manager, cfg.adb, cfg.emulator.instance.name, cfg.emulator.instance.index)
+            mumu = MuMu(cfg.manager, cfg.adb, cfg.emulator.instance.name, cfg.emulator.instance.index, adb_port=cfg.adb_port or None)
             serial = mumu.serial
             if not serial:
                 raise RuntimeError("模拟器未启动或拿不到 ADB 端口（先 BCJH.exe --start）")

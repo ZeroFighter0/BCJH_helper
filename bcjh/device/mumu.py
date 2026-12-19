@@ -9,6 +9,7 @@ import ctypes
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -23,6 +24,112 @@ class MuMuError(RuntimeError):
     pass
 
 
+def _find_mumu_binaries_near(exe_path: Path) -> tuple[Path | None, Path | None]:
+    """从已知 MuMu 可执行文件路径向上查找 MuMuManager.exe 与 adb.exe。"""
+    cur = exe_path.parent
+    mgr: Path | None = None
+    for _ in range(4):
+        mgr_candidates = (
+            cur / "nx_main" / "MuMuManager.exe",
+            cur / "shell" / "MuMuManager.exe",
+            cur / "MuMuManager.exe",
+        )
+        mgr = next((p for p in mgr_candidates if p.exists()), None)
+        if mgr is not None:
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    if mgr is None:
+        return None, None
+
+    root = mgr.parent.parent if mgr.parent.name.lower() in ("nx_main", "shell") else mgr.parent
+    adb_candidates = (
+        root / "shell" / "adb.exe",
+        root / "nx_main" / "adb.exe",
+        mgr.parent / "adb.exe",
+        root / "adb.exe",
+    )
+    adb = next((p for p in adb_candidates if p.exists()), None)
+    return mgr, adb
+
+
+def detect_running_mumus() -> list[dict[str, object]]:
+    """自动检测所有正在运行的 MuMu 模拟器实例及其路径与 ADB 端口。"""
+    candidate_exes: list[Path] = []
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'MuMu|Nemu' -and $_.ExecutablePath } | Select-Object -ExpandProperty ExecutablePath -Unique",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    p = line.strip()
+                    if p:
+                        candidate_exes.append(Path(p))
+        except Exception:
+            pass
+
+        # 常见安装目录兜底
+        for drive in ("C:", "D:", "E:", "F:"):
+            for rel in (
+                "Program Files/Netease/MuMuPlayer-12.0/nx_main/MuMuManager.exe",
+                "Program Files/Netease/MuMuPlayerGlobal-12.0/nx_main/MuMuManager.exe",
+                "Games/MuMuPlayer-12.0/nx_main/MuMuManager.exe",
+                "MuMuPlayer-12.0/nx_main/MuMuManager.exe",
+            ):
+                p = Path(f"{drive}/{rel}")
+                if p.exists():
+                    candidate_exes.append(p)
+
+    results: list[dict[str, object]] = []
+    seen_mgrs: set[str] = set()
+    for exe in candidate_exes:
+        mgr, adb = _find_mumu_binaries_near(exe)
+        if mgr is None:
+            continue
+        key = str(mgr).lower()
+        if key in seen_mgrs:
+            continue
+        seen_mgrs.add(key)
+
+        try:
+            probe = MuMu(mgr, adb)
+            all_info = probe.info_all()
+        except Exception:
+            continue
+
+        for rec in all_info.values():
+            if rec.get("is_process_started") and rec.get("adb_port"):
+                results.append(
+                    {
+                        "manager": str(mgr),
+                        "adb": str(adb) if adb else "",
+                        "adb_port": int(rec.get("adb_port") or 0),
+                        "instance_name": str(rec.get("name") or ""),
+                        "instance_index": int(rec.get("index") or 0),
+                    }
+                )
+    return results
+
+
+def detect_running_mumu() -> dict[str, object] | None:
+    """自动检测单个正在运行的 MuMu 模拟器路径与 ADB 端口。"""
+    found = detect_running_mumus()
+    return found[0] if found else None
+
+
 class MuMu:
     def __init__(
         self,
@@ -30,11 +137,13 @@ class MuMu:
         adb_path: str | Path | None = None,
         name: str | None = None,
         index: int = 0,
+        adb_port: int | None = None,
     ):
         self.manager = Path(manager)
         self.adb_path = Path(adb_path) if adb_path else None
         self.name = (name or "").strip() or None
         self.default_index = int(index)
+        self.adb_port = int(adb_port) if adb_port and int(adb_port) > 0 else None
         self.log = logging.getLogger("bcjh.mumu")
 
     # ------------------------------------------------------------------ 基础
@@ -97,12 +206,20 @@ class MuMu:
 
     @property
     def serial(self) -> str | None:
-        """安卓已启动时返回 127.0.0.1:端口，否则 None。"""
+        """安卓已启动时返回 127.0.0.1:端口；若用户指定了 adb_port 则优先使用。"""
+        if self.adb_port:
+            return f"127.0.0.1:{self.adb_port}"
         rec = self.info()
         host, port = rec.get("adb_host_ip"), rec.get("adb_port")
         return f"{host}:{port}" if host and port else None
 
     def is_running(self) -> bool:
+        if not self.manager.exists() and self.adb_port:
+            try:
+                with socket.create_connection(("127.0.0.1", self.adb_port), timeout=0.5):
+                    return True
+            except OSError:
+                return False
         return bool(self.info().get("is_process_started"))
 
     def is_android_started(self) -> bool:

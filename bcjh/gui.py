@@ -17,10 +17,13 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .config import Config
+from .device.mumu import detect_running_mumus
 from .flow.scheduler import (
     TIME_FMT,
+    load_emulator_settings,
     load_restart_settings,
     load_schedule,
+    save_emulator_settings,
     save_restart_settings,
     update_next_run,
 )
@@ -77,6 +80,55 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_logs()
         self._refresh_queue()
+        self._auto_detect_emulator_on_startup()
+
+    def _auto_detect_emulator_on_startup(self) -> None:
+        """初次启动控制台（或未记录有效模拟器路径/端口）时，后台自动检测当前运行的模拟器并写入 user.yaml。"""
+        sched_path = self.cfg.root / "config" / "user.yaml"
+        emu = load_emulator_settings(sched_path)
+        mgr_str = str(emu.get("emulator_manager") or "")
+        adb_port = int(emu.get("adb_port") or 0)
+        if adb_port > 0 and mgr_str and Path(mgr_str).exists():
+            return
+
+        def _detect() -> None:
+            instances = detect_running_mumus()
+            if len(instances) == 1:
+                info = instances[0]
+                save_emulator_settings(
+                    sched_path,
+                    manager=str(info.get("manager") or ""),
+                    adb=str(info.get("adb") or ""),
+                    adb_port=int(info.get("adb_port") or 0),
+                )
+                self._log_q.put((
+                    "INFO",
+                    f"已自动检测到模拟器: 端口={info.get('adb_port')}, "
+                    f"MuMuManager={info.get('manager')}, ADB={info.get('adb')}（已写入 config/user.yaml）",
+                ))
+            elif len(instances) > 1:
+                # 多个模拟器同时运行时仅记录路径，不自动选定端口，提示用户自行填入
+                first = instances[0]
+                save_emulator_settings(
+                    sched_path,
+                    manager=str(first.get("manager") or ""),
+                    adb=str(first.get("adb") or ""),
+                )
+                desc = "、".join(
+                    f"{x.get('instance_name') or x.get('instance_index')}(端口 {x.get('adb_port')})"
+                    for x in instances
+                )
+                self._log_q.put((
+                    "WARNING",
+                    f"检测到多个正在运行的模拟器：{desc}，请在「重启设置 ▾」中自行填入目标 ADB 端口号",
+                ))
+            else:
+                self._log_q.put((
+                    "WARNING",
+                    "未自动检测到正在运行的 MuMu 模拟器；可先启动模拟器后在「重启设置 ▾」中点击「自动检测」或手动填写 ADB 端口",
+                ))
+
+        threading.Thread(target=_detect, daemon=True).start()
 
     # ------------------------------------------------------------------ UI
     def _apply_icon(self) -> None:
@@ -319,9 +371,11 @@ class App:
 
     # ------------------------------------------------------------------ 任务控制
     def _open_restart_settings(self) -> None:
-        """弹出「重启设置」二次菜单，用于修改重启间隔与重启提前间隔。"""
+        """弹出「重启设置」二次菜单，用于修改重启间隔、重启提前间隔与 ADB 端口号。"""
         sched_path = self.cfg.root / "config" / "user.yaml"
         interval_min, lead_min = load_restart_settings(sched_path)
+        emu_cfg = load_emulator_settings(sched_path)
+        cur_port = int(emu_cfg.get("adb_port") or 0)
 
         win = tk.Toplevel(self.root)
         win.title("重启设置")
@@ -337,19 +391,63 @@ class App:
 
         var_interval = tk.StringVar(value=_fmt_num(interval_min))
         var_lead = tk.StringVar(value=_fmt_num(lead_min))
+        var_port = tk.StringVar(value=str(cur_port) if cur_port > 0 else "")
+        detected_paths: dict[str, str] = {}
 
         ttk.Label(frm, text="重启间隔（分钟）：").grid(row=0, column=0, sticky="w", pady=6)
-        ent_interval = ttk.Entry(frm, textvariable=var_interval, width=14)
+        ent_interval = ttk.Entry(frm, textvariable=var_interval, width=16)
         ent_interval.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=6)
         ttk.Label(frm, text="超过该间隔自动休眠关模拟器", foreground="#666666").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(0, 8)
         )
 
         ttk.Label(frm, text="重启提前间隔（分钟）：").grid(row=2, column=0, sticky="w", pady=6)
-        ent_lead = ttk.Entry(frm, textvariable=var_lead, width=14)
+        ent_lead = ttk.Entry(frm, textvariable=var_lead, width=16)
         ent_lead.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=6)
         ttk.Label(frm, text="在下次任务前多少分钟唤醒重启", foreground="#666666").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(0, 10)
+            row=3, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+
+        ttk.Label(frm, text="ADB 端口号：").grid(row=4, column=0, sticky="w", pady=6)
+        port_row = ttk.Frame(frm)
+        port_row.grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=6)
+        ent_port = ttk.Entry(port_row, textvariable=var_port, width=10)
+        ent_port.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def _detect_port() -> None:
+            instances = detect_running_mumus()
+            if not instances:
+                messagebox.showwarning("自动检测", "未检测到正在运行的 MuMu 模拟器，请先启动模拟器。", parent=win)
+                return
+            if len(instances) > 1:
+                detected_paths["manager"] = str(instances[0].get("manager") or "")
+                detected_paths["adb"] = str(instances[0].get("adb") or "")
+                desc = "\n".join(
+                    f"- {x.get('instance_name') or x.get('instance_index')}：端口 {x.get('adb_port')}"
+                    for x in instances
+                )
+                self._log_q.put(("WARNING", f"检测到多个正在运行的模拟器，请自行填入目标 ADB 端口号：\n{desc}"))
+                messagebox.showwarning(
+                    "检测到多个模拟器",
+                    f"检测到多个正在运行的模拟器，请自行填入目标 ADB 端口号：\n\n{desc}",
+                    parent=win,
+                )
+                return
+            info = instances[0]
+            p = int(info.get("adb_port") or 0)
+            if p > 0:
+                var_port.set(str(p))
+            detected_paths["manager"] = str(info.get("manager") or "")
+            detected_paths["adb"] = str(info.get("adb") or "")
+            messagebox.showinfo(
+                "自动检测成功",
+                f"检测到模拟器实例：{info.get('instance_name') or info.get('instance_index')}\nADB 端口：{p}",
+                parent=win,
+            )
+
+        ttk.Button(port_row, text="自动检测", width=8, command=_detect_port).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(frm, text="留空或 0 表示自动获取，保存后写入 user.yaml", foreground="#666666").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(0, 10)
         )
 
         def _save() -> bool:
@@ -365,8 +463,32 @@ class App:
             if ld > iv and iv > 0:
                 messagebox.showerror("输入错误", "重启提前间隔不能大于重启间隔", parent=win)
                 return False
+
+            port_str = var_port.get().strip()
+            if not port_str:
+                port_val = 0
+            else:
+                try:
+                    port_val = int(port_str)
+                except ValueError:
+                    messagebox.showerror("输入错误", "ADB 端口号必须为整数（如 16384）", parent=win)
+                    return False
+                if not (0 <= port_val <= 65535):
+                    messagebox.showerror("输入错误", "ADB 端口号必须在 0 ~ 65535 之间", parent=win)
+                    return False
+
             save_restart_settings(sched_path, iv, ld)
-            self._log_q.put(("INFO", f"重启设置已更新: 重启间隔={_fmt_num(iv)}分钟, 提前间隔={_fmt_num(ld)}分钟"))
+            save_emulator_settings(
+                sched_path,
+                manager=detected_paths.get("manager"),
+                adb=detected_paths.get("adb"),
+                adb_port=port_val,
+            )
+            port_desc = str(port_val) if port_val > 0 else "自动"
+            self._log_q.put((
+                "INFO",
+                f"重启设置已更新: 重启间隔={_fmt_num(iv)}分钟, 提前间隔={_fmt_num(ld)}分钟, ADB端口={port_desc}",
+            ))
             win.destroy()
             return True
 
@@ -376,7 +498,7 @@ class App:
             self._start_engine("restart_setup", False, False, "重启设置")
 
         btns = ttk.Frame(frm)
-        btns.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Button(btns, text="保存设置", command=_save).pack(side=tk.LEFT, padx=(0, 6))
         btn_run = ttk.Button(btns, text="立即执行一次", command=_run_now)
         if self._worker and self._worker.is_alive():

@@ -72,6 +72,12 @@ def save_schedule(path: Path, data: dict[str, str | datetime]) -> None:
     serialized["daily_gift_date"] = str(data.get("daily_gift_date", existing.get("daily_gift_date", "")))
     serialized["restart_interval_min"] = float(data.get("restart_interval_min", existing.get("restart_interval_min", 12)))
     serialized["restart_lead_min"] = float(data.get("restart_lead_min", existing.get("restart_lead_min", 2)))
+    serialized["emulator_manager"] = str(data.get("emulator_manager", existing.get("emulator_manager", "")))
+    serialized["emulator_adb"] = str(data.get("emulator_adb", existing.get("emulator_adb", "")))
+    try:
+        serialized["adb_port"] = int(data.get("adb_port", existing.get("adb_port", 0)) or 0)
+    except (TypeError, ValueError):
+        serialized["adb_port"] = 0
     with path.open("w", encoding="utf-8") as f:
         yaml.safe_dump(serialized, f, allow_unicode=True, sort_keys=False)
 
@@ -100,6 +106,41 @@ def save_restart_settings(path: Path, interval_min: float, lead_min: float) -> N
             "restart_lead_min": max(0.0, float(lead_min)),
         },
     )
+
+
+def load_emulator_settings(path: Path) -> dict[str, object]:
+    """读取用户设定文件中的模拟器路径与 ADB 端口。"""
+    raw = _load_raw(path)
+    manager = str(raw.get("emulator_manager", "") or "").strip()
+    adb = str(raw.get("emulator_adb", "") or "").strip()
+    try:
+        adb_port = int(raw.get("adb_port", 0) or 0)
+    except (TypeError, ValueError):
+        adb_port = 0
+    return {
+        "emulator_manager": manager,
+        "emulator_adb": adb,
+        "adb_port": max(0, adb_port),
+    }
+
+
+def save_emulator_settings(
+    path: Path,
+    manager: str | None = None,
+    adb: str | None = None,
+    adb_port: int | None = None,
+) -> None:
+    """将模拟器路径与 ADB 端口写入 config/user.yaml。"""
+    sched = load_schedule(path)
+    cur = load_emulator_settings(path)
+    payload: dict[str, object] = {**sched, **cur}
+    if manager is not None:
+        payload["emulator_manager"] = str(manager).strip()
+    if adb is not None:
+        payload["emulator_adb"] = str(adb).strip()
+    if adb_port is not None:
+        payload["adb_port"] = max(0, int(adb_port))
+    save_schedule(path, payload)
 
 
 def update_next_run(path: Path, task: str, wait_seconds: int, now: datetime | None = None) -> datetime:

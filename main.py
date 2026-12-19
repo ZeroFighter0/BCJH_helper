@@ -69,6 +69,7 @@ def build(cfg: Config):
         cfg.adb,
         cfg.emulator.instance.name,
         cfg.emulator.instance.index,
+        adb_port=cfg.adb_port or None,
     )
     matcher = Matcher(cfg.templates_dir)
     ocr = Ocr(bool(cfg.ocr.enabled))

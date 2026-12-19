@@ -52,13 +52,41 @@ class Config(Node):
         self.root = self.path.parent
 
     # ---- 派生路径 ----
+    def _user_settings(self) -> dict:
+        p = self.root / "config" / "user.yaml"
+        if not p.exists():
+            return {}
+        try:
+            with p.open(encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     @property
     def manager(self) -> Path:
+        u = str(self._user_settings().get("emulator_manager", "") or "").strip()
+        if u:
+            p = self._resolve(u)
+            if p.exists():
+                return p
         return self._resolve(self.emulator.manager)
 
     @property
     def adb(self) -> Path:
+        u = str(self._user_settings().get("emulator_adb", "") or "").strip()
+        if u:
+            p = self._resolve(u)
+            if p.exists():
+                return p
         return self._resolve(self.emulator.adb)
+
+    @property
+    def adb_port(self) -> int:
+        try:
+            return max(0, int(self._user_settings().get("adb_port", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def _resolve(self, p: str | Path) -> Path:
         path = Path(p)
